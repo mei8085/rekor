@@ -145,32 +145,73 @@ func UnmarshalEntry(pe models.ProposedEntry) (EntryImpl, error) {
 	return nil, fmt.Errorf("could not unmarshal entry for kind '%v'", kind)
 }
 
-// DecodeEntry maps the (abstract) input structure into the specific entry implementation class;
-// while doing so, it detects the case where we need to convert from string to []byte and does
-// the base64 decoding required to make that happen.
-// This also detects converting from string to strfmt.DateTime
+// strictDecodeHook preserves the historical decoding contract for the two
+// conversions Rekor performs on the way in:
+//   - a JSON string mapped onto a []byte/strfmt.Base64 field is base64-decoded;
+//   - a JSON string mapped onto a strfmt.DateTime field is parsed as a date-time.
+//
+// Every other source/target combination is returned untouched so that
+// mapstructure's own (non-weakly-typed) type checking rejects mismatched
+// material instead of coercing it into the target type's contract.
+func strictDecodeHook(f reflect.Type, t reflect.Type, data any) (any, error) {
+	if f.Kind() != reflect.String || (t.Kind() != reflect.Slice && t != reflect.TypeFor[strfmt.DateTime]()) {
+		return data, nil
+	}
+
+	if data == nil {
+		return nil, errors.New("attempted to decode nil data")
+	}
+
+	if t == reflect.TypeFor[strfmt.DateTime]() {
+		return strfmt.ParseDateTime(data.(string))
+	}
+
+	bytes, err := base64.StdEncoding.DecodeString(data.(string))
+	if err != nil {
+		return []byte{}, fmt.Errorf("failed parsing base64 data: %w", err)
+	}
+	if t == reflect.TypeFor[strfmt.Base64]() {
+		return strfmt.Base64(bytes), nil
+	}
+	return bytes, nil
+}
+
+// DecodeEntry maps the (abstract) input structure into the specific entry
+// implementation class.
+//
+// The decode is strict and type-bound: source keys are matched exactly against
+// the destination struct's `json` tags, so any field that does not belong to
+// the target type's contract (including fields borrowed from another entry
+// kind, an unsupported/renamed version, or an unrecognized nested key) causes
+// the whole decode to fail rather than being silently dropped. Likewise, a
+// value whose type does not match the field is rejected. This keeps the
+// signature and the artifact body within a single, type-specific contract and
+// prevents foreign fields from being treated as authenticated subject
+// information.
+//
+// The destination is only overwritten after the entire input has decoded
+// successfully, so a failure never leaves a partially populated entry behind.
+// output must be a non-nil pointer to the destination value.
 func DecodeEntry(input, output any) error {
+	if output == nil {
+		return errors.New("decode target cannot be nil")
+	}
+	outVal := reflect.ValueOf(output)
+	if outVal.Kind() != reflect.Ptr || outVal.IsNil() {
+		return fmt.Errorf("decode target must be a non-nil pointer, got %T", output)
+	}
+
+	// Decode into a fresh, addressable copy of the destination element. The
+	// caller's value is untouched until the whole input has decoded, which
+	// guarantees no partially populated entry survives a failure.
+	local := reflect.New(outVal.Elem().Type())
+
 	cfg := mapstructure.DecoderConfig{
-		DecodeHook: func(f reflect.Type, t reflect.Type, data any) (any, error) {
-			if f.Kind() != reflect.String || t.Kind() != reflect.Slice && t != reflect.TypeFor[strfmt.DateTime]() {
-				return data, nil
-			}
-
-			if data == nil {
-				return nil, errors.New("attempted to decode nil data")
-			}
-
-			if t == reflect.TypeFor[strfmt.DateTime]() {
-				return strfmt.ParseDateTime(data.(string))
-			}
-
-			bytes, err := base64.StdEncoding.DecodeString(data.(string))
-			if err != nil {
-				return []byte{}, fmt.Errorf("failed parsing base64 data: %w", err)
-			}
-			return bytes, nil
-		},
-		Result: output,
+		TagName:     "json",
+		ErrorUnused: true,
+		MatchName:   func(mapKey, fieldName string) bool { return mapKey == fieldName },
+		DecodeHook:  strictDecodeHook,
+		Result:      local.Interface(),
 	}
 
 	dec, err := mapstructure.NewDecoder(&cfg)
@@ -178,7 +219,26 @@ func DecodeEntry(input, output any) error {
 		return fmt.Errorf("error initializing decoder: %w", err)
 	}
 
-	return dec.Decode(input)
+	if err := dec.Decode(input); err != nil {
+		return fmt.Errorf("error decoding entry: %w", err)
+	}
+
+	outVal.Elem().Set(local.Elem())
+	return nil
+}
+
+// StrictDecodeEntryInto decodes input into a fresh value of type T using the
+// same strict, type-bound rules as DecodeEntry and returns it only on success.
+// Decoding happens entirely on a local value, which guarantees that a failed
+// decode never mutates a caller-provided entry and never produces a partially
+// populated (and therefore non-canonical) object that could reach the log.
+func StrictDecodeEntryInto[T any](input any) (T, error) {
+	var result T
+	if err := DecodeEntry(input, &result); err != nil {
+		var zero T
+		return zero, err
+	}
+	return result, nil
 }
 
 // CanonicalizeEntry returns the entry marshalled in JSON according to the

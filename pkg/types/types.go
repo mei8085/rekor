@@ -60,7 +60,14 @@ func (rt *RekorType) VersionedUnmarshal(pe models.ProposedEntry, version string)
 	if pe == nil {
 		return entry, nil
 	}
-	return entry, entry.Unmarshal(pe)
+	// On unmarshal failure return no entry at all: handing back the
+	// half-populated implementation would let a caller mistake an object that
+	// never satisfied the type contract for a usable (and potentially
+	// insertable) entry.
+	if err := entry.Unmarshal(pe); err != nil {
+		return nil, err
+	}
+	return entry, nil
 }
 
 // SupportedVersions returns a list of versions of this type that can be currently entered into the log
