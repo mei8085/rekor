@@ -17,6 +17,8 @@ package types
 
 import (
 	"context"
+	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -145,5 +147,72 @@ func TestUnmarshalEntry_DoesNotApplyToReadPath(t *testing.T) {
 	SetAllowedKindsForSubmission([]string{fakeKind})
 	if _, err := UnmarshalEntry(fakeProposedEntry{}); err != nil {
 		t.Errorf("UnmarshalEntry must remain unaffected by submission allowlist; got: %v", err)
+	}
+}
+
+// decodeStrictSchema is a stand-in schema type for the strict-decoder tests.
+type decodeStrictSchema struct {
+	Name   *string       `json:"name"`
+	Items  []string      `json:"items"`
+	Bytes  strfmt.Base64 `json:"bytes,omitempty"`
+	Nested *struct {
+		Count *int `json:"count"`
+	} `json:"nested,omitempty"`
+}
+
+func TestDecodeEntryStrict_MapMatchesTyped(t *testing.T) {
+	raw := []byte(`{"name":"a","items":["x",""],"bytes":"aGk=","nested":{"count":3}}`)
+
+	var typed decodeStrictSchema
+	if err := json.Unmarshal(raw, &typed); err != nil {
+		t.Fatalf("typed decode: %v", err)
+	}
+	var asMap map[string]any
+	if err := json.Unmarshal(raw, &asMap); err != nil {
+		t.Fatalf("map decode: %v", err)
+	}
+
+	var got decodeStrictSchema
+	if err := DecodeEntryStrict(asMap, &got); err != nil {
+		t.Fatalf("DecodeEntryStrict: %v", err)
+	}
+	if !reflect.DeepEqual(typed, got) {
+		t.Fatalf("map and typed decode diverged:\ntyped: %#v\n  map: %#v", typed, got)
+	}
+}
+
+func TestDecodeEntryStrict_RejectsWrongTypes(t *testing.T) {
+	cases := []map[string]any{
+		{"name": 123},
+		{"items": "not-an-array"},
+		{"items": []any{"ok", 1}},
+		{"bytes": 5},
+		{"nested": "not-an-object"},
+		{"nested": map[string]any{"count": "not-a-number"}},
+	}
+	for _, in := range cases {
+		var out decodeStrictSchema
+		if err := DecodeEntryStrict(in, &out); err == nil {
+			t.Errorf("expected rejection for input %#v, got %#v", in, out)
+		}
+	}
+}
+
+func TestDecodeEntryStrict_RejectedDecodeDoesNotMutate(t *testing.T) {
+	name := "original"
+	existing := decodeStrictSchema{Name: &name, Items: []string{"keep"}}
+
+	in := map[string]any{"name": 123}
+	if err := DecodeEntryStrict(in, &existing); err == nil {
+		t.Fatal("expected rejection")
+	}
+	if existing.Name == nil || *existing.Name != "original" || len(existing.Items) != 1 || existing.Items[0] != "keep" {
+		t.Fatalf("rejected decode mutated the output: %#v", existing)
+	}
+}
+
+func TestDecodeEntryStrict_NilOutput(t *testing.T) {
+	if err := DecodeEntryStrict(map[string]any{}, (*decodeStrictSchema)(nil)); err == nil {
+		t.Fatal("expected error for nil output")
 	}
 }

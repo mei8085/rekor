@@ -706,19 +706,29 @@ func TestDecodeEntryProposedContentVerifiers(t *testing.T) {
 		}
 	})
 
-	t.Run("null verifier in []any is preserved as nil", func(t *testing.T) {
+	t.Run("null verifier in []any matches typed path", func(t *testing.T) {
 		input := map[string]any{
 			"proposedContent": map[string]any{
 				"envelope":  "",
 				"verifiers": []any{nil, "IA=="},
 			},
 		}
-		var out models.DSSEV001Schema
+		raw, err := json.Marshal(input)
+		if err != nil {
+			t.Fatalf("marshal failed: %v", err)
+		}
+
+		var out, typed models.DSSEV001Schema
+		if err := json.Unmarshal(raw, &typed); err != nil {
+			t.Fatalf("typed decode failed: %v", err)
+		}
 		if err := DecodeEntry(input, &out); err != nil {
 			t.Fatalf("DecodeEntry failed: %v", err)
 		}
-		if len(out.ProposedContent.Verifiers) != 2 || out.ProposedContent.Verifiers[0] != nil {
-			t.Fatalf("expected first verifier to be nil, got %#v", out.ProposedContent.Verifiers)
+		// The map path must agree with encoding/json rather than preserving a
+		// nil element that the typed path would turn into an empty slice.
+		if !reflect.DeepEqual(typed, out) {
+			t.Fatalf("DecodeEntry divergence:\ntyped: %#v\n  map: %#v", typed, out)
 		}
 	})
 

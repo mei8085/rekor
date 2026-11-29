@@ -496,3 +496,48 @@ func TestInsertable(t *testing.T) {
 		})
 	}
 }
+
+// A submission is parsed into map[string]any before DecodeEntry runs. Fields
+// whose JSON type is wrong must be rejected rather than silently ignored, and
+// a rejected decode must not overwrite what the returned object already holds.
+func TestDecodeEntryRejectsWrongTypes(t *testing.T) {
+	cases := map[string]map[string]any{
+		"signature not an object": {"signature": "nope", "data": map[string]any{"content": "AA=="}},
+		"content not a string": {"signature": map[string]any{
+			"format":    "x509",
+			"content":   123,
+			"publicKey": map[string]any{"content": "AA=="},
+		}, "data": map[string]any{"content": "AA=="}},
+		"format not a string": {"signature": map[string]any{
+			"format":    5,
+			"content":   "AA==",
+			"publicKey": map[string]any{"content": "AA=="},
+		}, "data": map[string]any{"content": "AA=="}},
+		"hash value not a string": {"signature": map[string]any{
+			"format":    "x509",
+			"content":   "AA==",
+			"publicKey": map[string]any{"content": "AA=="},
+		}, "data": map[string]any{"hash": map[string]any{"algorithm": "sha256", "value": 1}}},
+		"invalid base64 content": {"signature": map[string]any{
+			"format":    "x509",
+			"content":   "!!notbase64!!",
+			"publicKey": map[string]any{"content": "AA=="},
+		}, "data": map[string]any{"content": "AA=="}},
+	}
+
+	for name, in := range cases {
+		t.Run(name, func(t *testing.T) {
+			existing := models.RekordV001Schema{
+				Signature: &models.RekordV001SchemaSignature{Format: new("x509")},
+				Data:      &models.RekordV001SchemaData{},
+			}
+			before := existing
+			if err := DecodeEntry(in, &existing); err == nil {
+				t.Fatalf("expected rejection, got %#v", existing)
+			}
+			if !reflect.DeepEqual(before, existing) {
+				t.Fatalf("rejected decode mutated output:\nbefore: %#v\n after: %#v", before, existing)
+			}
+		})
+	}
+}

@@ -20,7 +20,6 @@ import (
 	"context"
 	"crypto"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -93,64 +92,12 @@ func (v V001Entry) IndexKeys() ([]string, error) {
 	return result, nil
 }
 
-// DecodeEntry performs direct decode into the provided output pointer
-// without mutating the receiver on error.
+// DecodeEntry decodes an abstract hashedrekord spec into its schema type.
+// It delegates to types.DecodeEntryStrict so the submission (map) and retrieval
+// (typed) representations decode identically and malformed fields are rejected
+// rather than silently dropped. The output is only assigned on success.
 func DecodeEntry(input any, output *models.HashedrekordV001Schema) error {
-	if output == nil {
-		return fmt.Errorf("nil output *models.HashedrekordV001Schema")
-	}
-	var m models.HashedrekordV001Schema
-	// Single type-switch with map fast path
-	switch data := input.(type) {
-	case map[string]any:
-		mm := data
-		if sigRaw, ok := mm["signature"].(map[string]any); ok {
-			m.Signature = &models.HashedrekordV001SchemaSignature{}
-			if c, ok := sigRaw["content"].(string); ok && c != "" {
-				outb := make([]byte, base64.StdEncoding.DecodedLen(len(c)))
-				n, err := base64.StdEncoding.Decode(outb, []byte(c))
-				if err != nil {
-					return fmt.Errorf("failed parsing base64 data for signature content: %w", err)
-				}
-				m.Signature.Content = outb[:n]
-			}
-			if pkRaw, ok := sigRaw["publicKey"].(map[string]any); ok {
-				m.Signature.PublicKey = &models.HashedrekordV001SchemaSignaturePublicKey{}
-				if c, ok := pkRaw["content"].(string); ok && c != "" {
-					outb := make([]byte, base64.StdEncoding.DecodedLen(len(c)))
-					n, err := base64.StdEncoding.Decode(outb, []byte(c))
-					if err != nil {
-						return fmt.Errorf("failed parsing base64 data for public key content: %w", err)
-					}
-					m.Signature.PublicKey.Content = outb[:n]
-				}
-			}
-		}
-		if dataRaw, ok := mm["data"].(map[string]any); ok {
-			if hRaw, ok := dataRaw["hash"].(map[string]any); ok {
-				m.Data = &models.HashedrekordV001SchemaData{Hash: &models.HashedrekordV001SchemaDataHash{}}
-				if alg, ok := hRaw["algorithm"].(string); ok {
-					m.Data.Hash.Algorithm = &alg
-				}
-				if val, ok := hRaw["value"].(string); ok {
-					m.Data.Hash.Value = &val
-				}
-			}
-		}
-		*output = m
-		return nil
-	case *models.HashedrekordV001Schema:
-		if data == nil {
-			return fmt.Errorf("nil *models.HashedrekordV001Schema")
-		}
-		*output = *data
-		return nil
-	case models.HashedrekordV001Schema:
-		*output = data
-		return nil
-	default:
-		return fmt.Errorf("unsupported input type %T for DecodeEntry", input)
-	}
+	return types.DecodeEntryStrict(input, output)
 }
 
 func (v *V001Entry) Unmarshal(pe models.ProposedEntry) error {

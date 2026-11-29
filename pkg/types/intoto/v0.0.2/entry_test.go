@@ -770,3 +770,79 @@ func TestInsertable(t *testing.T) {
 		})
 	}
 }
+
+// The public key is part of the entry's identity. Two encodings of the same key
+// must canonicalize to the same log content; otherwise one key could produce
+// several log identities depending on PEM formatting.
+func TestCanonicalizeUsesCanonicalPublicKey(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonicalPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+
+	// The same key with harmless formatting differences that PEM parsing accepts.
+	var styled bytes.Buffer
+	styled.WriteString("\n-----BEGIN PUBLIC KEY-----\n")
+	b64 := base64.StdEncoding.EncodeToString(der)
+	for i := 0; i < len(b64); i += 64 {
+		end := min(i+64, len(b64))
+		styled.WriteString(b64[i:end])
+		styled.WriteString("  \n")
+	}
+	styled.WriteString("-----END PUBLIC KEY-----\n\n")
+
+	env := envelope(t, key, []byte("hello"))
+	envBytes, err := json.Marshal(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envHash := sha256.Sum256(envBytes)
+
+	build := func(pub []byte) *models.Intoto {
+		payload := strfmt.Base64([]byte(env.Payload))
+		sig := strfmt.Base64([]byte(env.Signatures[0].Sig))
+		pk := strfmt.Base64(pub)
+		payloadType := env.PayloadType
+		return &models.Intoto{
+			APIVersion: new(APIVERSION),
+			Spec: &models.IntotoV002Schema{
+				Content: &models.IntotoV002SchemaContent{
+					Envelope: &models.IntotoV002SchemaContentEnvelope{
+						Payload:     payload,
+						PayloadType: &payloadType,
+						Signatures: []*models.IntotoV002SchemaContentEnvelopeSignaturesItems0{
+							{Keyid: env.Signatures[0].KeyID, Sig: &sig, PublicKey: &pk},
+						},
+					},
+					Hash: &models.IntotoV002SchemaContentHash{
+						Algorithm: conv.Pointer(models.IntotoV002SchemaContentHashAlgorithmSha256),
+						Value:     new(hex.EncodeToString(envHash[:])),
+					},
+				},
+			},
+		}
+	}
+
+	canonicalize := func(pub []byte) []byte {
+		v := &V002Entry{}
+		if err := v.Unmarshal(build(pub)); err != nil {
+			t.Fatalf("Unmarshal: %v", err)
+		}
+		b, err := v.Canonicalize(context.Background())
+		if err != nil {
+			t.Fatalf("Canonicalize: %v", err)
+		}
+		return b
+	}
+
+	first := canonicalize(canonicalPEM)
+	second := canonicalize(styled.Bytes())
+	if !bytes.Equal(first, second) {
+		t.Fatalf("equivalent public key encodings produced different canonical entries:\n first: %s\nsecond: %s", first, second)
+	}
+}

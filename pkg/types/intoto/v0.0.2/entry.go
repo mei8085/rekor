@@ -65,6 +65,12 @@ func SetMaxAttestationSize(limit int) {
 type V002Entry struct {
 	IntotoObj models.IntotoV002Schema
 	env       dsse.Envelope
+	// canonicalKeys holds the canonical encoding of each verified signature's
+	// public key, indexed by the base64 of the key content that was submitted.
+	// Canonicalize uses it so the stored entry commits to the key's canonical
+	// form rather than to whatever equivalent encoding the client happened to
+	// send.
+	canonicalKeys map[string]strfmt.Base64
 }
 
 func (v V002Entry) APIVersion() string {
@@ -180,124 +186,12 @@ func parseSlsaPredicate(p []byte) (*in_toto.ProvenanceStatement, error) {
 	return &predicate, nil
 }
 
-// DecodeEntry performs direct decode into the provided output pointer
-// without mutating the receiver on error.
+// DecodeEntry decodes an abstract intoto v0.0.2 spec into its schema type.
+// It delegates to types.DecodeEntryStrict so the submission (map) and retrieval
+// (typed) representations decode identically and malformed fields are rejected
+// rather than silently dropped. The output is only assigned on success.
 func DecodeEntry(input any, output *models.IntotoV002Schema) error {
-	if output == nil {
-		return fmt.Errorf("nil output *models.IntotoV002Schema")
-	}
-	var m models.IntotoV002Schema
-	switch in := input.(type) {
-	case map[string]any:
-		mm := in
-		m.Content = &models.IntotoV002SchemaContent{Envelope: &models.IntotoV002SchemaContentEnvelope{}}
-		if c, ok := mm["content"].(map[string]any); ok {
-			if env, ok := c["envelope"].(map[string]any); ok {
-				if pt, ok := env["payloadType"].(string); ok {
-					m.Content.Envelope.PayloadType = &pt
-				}
-				if p, ok := env["payload"].(string); ok && p != "" {
-					outb := make([]byte, base64.StdEncoding.DecodedLen(len(p)))
-					n, err := base64.StdEncoding.Decode(outb, []byte(p))
-					if err != nil {
-						return fmt.Errorf("failed parsing base64 data for payload: %w", err)
-					}
-					m.Content.Envelope.Payload = strfmt.Base64(outb[:n])
-				}
-				if raw, ok := env["signatures"]; ok {
-					switch sigs := raw.(type) {
-					case []any:
-						m.Content.Envelope.Signatures = make([]*models.IntotoV002SchemaContentEnvelopeSignaturesItems0, 0, len(sigs))
-						for _, s := range sigs {
-							if sm, ok := s.(map[string]any); ok {
-								item := &models.IntotoV002SchemaContentEnvelopeSignaturesItems0{}
-								if kid, ok := sm["keyid"].(string); ok {
-									item.Keyid = kid
-								}
-								if sig, ok := sm["sig"].(string); ok {
-									outb := make([]byte, base64.StdEncoding.DecodedLen(len(sig)))
-									n, err := base64.StdEncoding.Decode(outb, []byte(sig))
-									if err != nil {
-										return fmt.Errorf("failed parsing base64 data for signature: %w", err)
-									}
-									b := strfmt.Base64(outb[:n])
-									item.Sig = &b
-								}
-								if pk, ok := sm["publicKey"].(string); ok {
-									outb := make([]byte, base64.StdEncoding.DecodedLen(len(pk)))
-									n, err := base64.StdEncoding.Decode(outb, []byte(pk))
-									if err != nil {
-										return fmt.Errorf("failed parsing base64 data for public key: %w", err)
-									}
-									b := strfmt.Base64(outb[:n])
-									item.PublicKey = &b
-								}
-								m.Content.Envelope.Signatures = append(m.Content.Envelope.Signatures, item)
-							}
-						}
-					case []map[string]any:
-						m.Content.Envelope.Signatures = make([]*models.IntotoV002SchemaContentEnvelopeSignaturesItems0, 0, len(sigs))
-						for _, sm := range sigs {
-							item := &models.IntotoV002SchemaContentEnvelopeSignaturesItems0{}
-							if kid, ok := sm["keyid"].(string); ok {
-								item.Keyid = kid
-							}
-							if sig, ok := sm["sig"].(string); ok {
-								outb := make([]byte, base64.StdEncoding.DecodedLen(len(sig)))
-								n, err := base64.StdEncoding.Decode(outb, []byte(sig))
-								if err != nil {
-									return fmt.Errorf("failed parsing base64 data for signature: %w", err)
-								}
-								b := strfmt.Base64(outb[:n])
-								item.Sig = &b
-							}
-							if pk, ok := sm["publicKey"].(string); ok {
-								outb := make([]byte, base64.StdEncoding.DecodedLen(len(pk)))
-								n, err := base64.StdEncoding.Decode(outb, []byte(pk))
-								if err != nil {
-									return fmt.Errorf("failed parsing base64 data for public key: %w", err)
-								}
-								b := strfmt.Base64(outb[:n])
-								item.PublicKey = &b
-							}
-							m.Content.Envelope.Signatures = append(m.Content.Envelope.Signatures, item)
-						}
-					}
-				}
-			}
-			if h, ok := c["hash"].(map[string]any); ok {
-				m.Content.Hash = &models.IntotoV002SchemaContentHash{}
-				if alg, ok := h["algorithm"].(string); ok {
-					m.Content.Hash.Algorithm = &alg
-				}
-				if val, ok := h["value"].(string); ok {
-					m.Content.Hash.Value = &val
-				}
-			}
-			if ph, ok := c["payloadHash"].(map[string]any); ok {
-				m.Content.PayloadHash = &models.IntotoV002SchemaContentPayloadHash{}
-				if alg, ok := ph["algorithm"].(string); ok {
-					m.Content.PayloadHash.Algorithm = &alg
-				}
-				if val, ok := ph["value"].(string); ok {
-					m.Content.PayloadHash.Value = &val
-				}
-			}
-		}
-		*output = m
-		return nil
-	case *models.IntotoV002Schema:
-		if in == nil {
-			return fmt.Errorf("nil *models.IntotoV002Schema")
-		}
-		*output = *in
-		return nil
-	case models.IntotoV002Schema:
-		*output = in
-		return nil
-	default:
-		return fmt.Errorf("unsupported input type %T for DecodeEntry", input)
-	}
+	return types.DecodeEntryStrict(input, output)
 }
 
 func (v *V002Entry) Unmarshal(pe models.ProposedEntry) error {
@@ -353,6 +247,13 @@ func (v *V002Entry) Unmarshal(pe models.ProposedEntry) error {
 
 	v.env = *env
 
+	// Record each submitted key's canonical encoding. Distinct clients can send
+	// the same key with different (but equivalent) PEM formatting; committing to
+	// the canonical form keeps one key from producing several log identities.
+	if err := v.captureCanonicalKeys(); err != nil {
+		return err
+	}
+
 	decodedPayload, err := base64.StdEncoding.DecodeString(string(v.IntotoObj.Content.Envelope.Payload))
 	if err != nil {
 		return fmt.Errorf("could not decode envelope payload: %w", err)
@@ -392,11 +293,37 @@ func (v *V002Entry) Canonicalize(_ context.Context) ([]byte, error) {
 		return nil, errors.New("missing signatures")
 	}
 
+	// Commit to the canonical encoding of each public key. Fall back to the
+	// submitted bytes for entries that were not hydrated through Unmarshal
+	// (e.g. constructed directly), where no canonical key was captured.
+	signatures := make([]*models.IntotoV002SchemaContentEnvelopeSignaturesItems0, 0, len(v.IntotoObj.Content.Envelope.Signatures))
+	for _, sig := range v.IntotoObj.Content.Envelope.Signatures {
+		if sig == nil {
+			return nil, errors.New("missing signature entry")
+		}
+		if sig.PublicKey == nil || sig.Sig == nil {
+			return nil, errors.New("missing signature content")
+		}
+
+		publicKey := *sig.PublicKey
+		if canonical, ok := v.canonicalKeys[string(*sig.PublicKey)]; ok {
+			publicKey = canonical
+		} else if key, err := x509.NewPublicKey(bytes.NewReader(*sig.PublicKey)); err == nil {
+			if canonical, err := key.CanonicalValue(); err == nil {
+				publicKey = canonical
+			}
+		}
+
+		canonicalSig := *sig
+		canonicalSig.PublicKey = &publicKey
+		signatures = append(signatures, &canonicalSig)
+	}
+
 	canonicalEntry := models.IntotoV002Schema{
 		Content: &models.IntotoV002SchemaContent{
 			Envelope: &models.IntotoV002SchemaContentEnvelope{
 				PayloadType: v.IntotoObj.Content.Envelope.PayloadType,
-				Signatures:  v.IntotoObj.Content.Envelope.Signatures,
+				Signatures:  signatures,
 			},
 			Hash:        v.IntotoObj.Content.Hash,
 			PayloadHash: v.IntotoObj.Content.PayloadHash,
@@ -407,6 +334,28 @@ func (v *V002Entry) Canonicalize(_ context.Context) ([]byte, error) {
 		Spec:       &canonicalEntry}
 
 	return json.Marshal(&itObj)
+}
+
+// captureCanonicalKeys records the canonical PEM encoding of every public key
+// in the entry, keyed by the submitted base64 content, so Canonicalize can
+// replace equivalent encodings with a single canonical form.
+func (v *V002Entry) captureCanonicalKeys() error {
+	v.canonicalKeys = make(map[string]strfmt.Base64, len(v.IntotoObj.Content.Envelope.Signatures))
+	for _, sig := range v.IntotoObj.Content.Envelope.Signatures {
+		if sig == nil || sig.PublicKey == nil {
+			continue
+		}
+		key, err := x509.NewPublicKey(bytes.NewReader(*sig.PublicKey))
+		if err != nil {
+			return fmt.Errorf("could not parse public key as x509: %w", err)
+		}
+		canonical, err := key.CanonicalValue()
+		if err != nil {
+			return fmt.Errorf("could not canonicalize public key: %w", err)
+		}
+		v.canonicalKeys[string(*sig.PublicKey)] = canonical
+	}
+	return nil
 }
 
 // AttestationKey returns the digest of the attestation that was uploaded, to be used to lookup the attestation from storage

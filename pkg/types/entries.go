@@ -18,6 +18,7 @@ package types
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -145,10 +146,14 @@ func UnmarshalEntry(pe models.ProposedEntry) (EntryImpl, error) {
 	return nil, fmt.Errorf("could not unmarshal entry for kind '%v'", kind)
 }
 
-// DecodeEntry maps the (abstract) input structure into the specific entry implementation class;
-// while doing so, it detects the case where we need to convert from string to []byte and does
-// the base64 decoding required to make that happen.
-// This also detects converting from string to strfmt.DateTime
+// DecodeEntry maps the (abstract) input structure into the specific entry
+// implementation class using mapstructure; while doing so, it detects the case
+// where we need to convert from string to []byte and does the base64 decoding
+// required to make that happen. This also detects converting from string to
+// strfmt.DateTime.
+//
+// Entry implementations use DecodeEntryStrict instead, which decodes through
+// encoding/json so the map and typed representations agree exactly.
 func DecodeEntry(input, output any) error {
 	cfg := mapstructure.DecoderConfig{
 		DecodeHook: func(f reflect.Type, t reflect.Type, data any) (any, error) {
@@ -179,6 +184,55 @@ func DecodeEntry(input, output any) error {
 	}
 
 	return dec.Decode(input)
+}
+
+// DecodeEntryStrict decodes an abstract entry spec into the concrete schema type
+// used by an entry implementation.
+//
+// The map representation (submission path) and the typed representation
+// (retrieval path) must decode to the same result, because a difference changes
+// the canonical entry and therefore its log identity: the same logical input
+// could be recorded under two hashes, or a submission that looks accepted could
+// silently drop a field. Encoding the map back to JSON and decoding it with
+// encoding/json guarantees that equivalence by construction and, unlike a
+// hand-rolled field walk, rejects a field whose JSON type is wrong instead of
+// ignoring it.
+//
+// Already-typed input is accepted as the value itself, preserving the shallow
+// copy of the previous implementation. The result is assigned only after a
+// successful decode, so a rejected decode never overwrites output.
+func DecodeEntryStrict[T any](input any, output *T) error {
+	if output == nil {
+		return errors.New("nil output")
+	}
+	if input == nil {
+		return errors.New("nil input")
+	}
+
+	switch data := input.(type) {
+	case *T:
+		if data == nil {
+			return errors.New("nil input")
+		}
+		*output = *data
+		return nil
+	case T:
+		*output = data
+		return nil
+	}
+
+	raw, err := json.Marshal(input)
+	if err != nil {
+		return fmt.Errorf("marshalling input: %w", err)
+	}
+
+	var decoded T
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return err
+	}
+
+	*output = decoded
+	return nil
 }
 
 // CanonicalizeEntry returns the entry marshalled in JSON according to the
