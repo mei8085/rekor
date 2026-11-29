@@ -118,17 +118,10 @@ var getCmd = &cobra.Command{
 				if err != nil {
 					return nil, fmt.Errorf("retrieving rekor public key: %w", err)
 				}
-				// verify log entry
+				// verify log entry, including inclusion proof, checkpoint, and SET
 				e = entry
 				if err := verify.VerifyLogEntry(ctx, &e, verifier); err != nil {
 					return nil, fmt.Errorf("unable to verify entry was added to log: %w", err)
-				}
-
-				// verify checkpoint
-				if entry.Verification.InclusionProof.Checkpoint != nil {
-					if err := verify.VerifyCheckpointSignature(&e, verifier); err != nil {
-						return nil, err
-					}
 				}
 
 				return parseEntry(ix, entry)

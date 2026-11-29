@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 
 	"github.com/go-openapi/runtime"
@@ -31,6 +32,31 @@ import (
 // GenerateTransparencyLogEntry returns a sigstore/protobuf-specs compliant message containing a
 // TransparencyLogEntry as defined at https://github.com/sigstore/protobuf-specs/blob/main/protos/sigstore_rekor.proto
 func GenerateTransparencyLogEntry(anon models.LogEntryAnon) (*rekor_pb.TransparencyLogEntry, error) {
+	if anon.LogID == nil {
+		return nil, errors.New("log ID missing from log entry")
+	}
+	if anon.LogIndex == nil {
+		return nil, errors.New("log index missing from log entry")
+	}
+	if anon.IntegratedTime == nil {
+		return nil, errors.New("integrated time missing from log entry")
+	}
+	if anon.Verification == nil || anon.Verification.InclusionProof == nil {
+		return nil, errors.New("inclusion proof missing from log entry")
+	}
+	if anon.Verification.InclusionProof.RootHash == nil {
+		return nil, errors.New("inclusion proof root hash missing from log entry")
+	}
+	if anon.Verification.InclusionProof.LogIndex == nil {
+		return nil, errors.New("inclusion proof log index missing from log entry")
+	}
+	if anon.Verification.InclusionProof.TreeSize == nil {
+		return nil, errors.New("inclusion proof tree size missing from log entry")
+	}
+	if anon.Verification.InclusionProof.Checkpoint == nil {
+		return nil, errors.New("checkpoint missing from log entry")
+	}
+
 	logIDHash, err := hex.DecodeString(*anon.LogID)
 	if err != nil {
 		return nil, fmt.Errorf("decoding logID string: %w", err)

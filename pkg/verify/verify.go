@@ -114,6 +114,15 @@ func VerifyCurrentCheckpoint(ctx context.Context, rClient *client.Rekor, verifie
 // not verify consistency against other checkpoints.
 // nolint
 func VerifyCheckpointSignature(e *models.LogEntryAnon, verifier signature.Verifier) error {
+	if e.Verification == nil || e.Verification.InclusionProof == nil {
+		return errors.New("inclusion proof not provided")
+	}
+	if e.Verification.InclusionProof.Checkpoint == nil {
+		return errors.New("checkpoint not provided")
+	}
+	if e.Verification.InclusionProof.RootHash == nil {
+		return errors.New("inclusion proof root hash not provided")
+	}
 	sth := &util.SignedCheckpoint{}
 	if err := sth.UnmarshalText([]byte(*e.Verification.InclusionProof.Checkpoint)); err != nil {
 		return fmt.Errorf("unmarshalling log entry checkpoint to SignedCheckpoint: %w", err)
@@ -123,7 +132,7 @@ func VerifyCheckpointSignature(e *models.LogEntryAnon, verifier signature.Verifi
 	}
 	rootHash, err := hex.DecodeString(*e.Verification.InclusionProof.RootHash)
 	if err != nil {
-		return errors.New("decoding inclusion proof root has")
+		return errors.New("decoding inclusion proof root hash")
 	}
 
 	if !bytes.Equal(rootHash, sth.Hash) {
@@ -143,8 +152,28 @@ func VerifyInclusion(ctx context.Context, e *models.LogEntryAnon) error {
 		return errors.New("inclusion proof not provided")
 	}
 
+	ip := e.Verification.InclusionProof
+	if ip.RootHash == nil {
+		return errors.New("inclusion proof root hash not provided")
+	}
+	if ip.LogIndex == nil {
+		return errors.New("inclusion proof log index not provided")
+	}
+	if ip.TreeSize == nil {
+		return errors.New("inclusion proof tree size not provided")
+	}
+	if *ip.LogIndex < 0 {
+		return fmt.Errorf("inclusion proof log index cannot be negative: %d", *ip.LogIndex)
+	}
+	if *ip.TreeSize <= 0 {
+		return fmt.Errorf("inclusion proof tree size must be positive: %d", *ip.TreeSize)
+	}
+	if *ip.LogIndex >= *ip.TreeSize {
+		return fmt.Errorf("inclusion proof log index %d is outside tree size %d", *ip.LogIndex, *ip.TreeSize)
+	}
+
 	hashes := [][]byte{}
-	for _, h := range e.Verification.InclusionProof.Hashes {
+	for _, h := range ip.Hashes {
 		hb, err := hex.DecodeString(h)
 		if err != nil {
 			return err
@@ -152,7 +181,7 @@ func VerifyInclusion(ctx context.Context, e *models.LogEntryAnon) error {
 		hashes = append(hashes, hb)
 	}
 
-	rootHash, err := hex.DecodeString(*e.Verification.InclusionProof.RootHash)
+	rootHash, err := hex.DecodeString(*ip.RootHash)
 	if err != nil {
 		return err
 	}
@@ -168,8 +197,8 @@ func VerifyInclusion(ctx context.Context, e *models.LogEntryAnon) error {
 	}
 	leafHash := rfc6962.DefaultHasher.HashLeaf(entryBytes)
 
-	if err := proof.VerifyInclusion(rfc6962.DefaultHasher, uint64(*e.Verification.InclusionProof.LogIndex),
-		uint64(*e.Verification.InclusionProof.TreeSize), leafHash, hashes, rootHash); err != nil { // nolint: gosec
+	if err := proof.VerifyInclusion(rfc6962.DefaultHasher, uint64(*ip.LogIndex),
+		uint64(*ip.TreeSize), leafHash, hashes, rootHash); err != nil { // nolint: gosec
 		return err
 	}
 
@@ -185,6 +214,18 @@ func VerifySignedEntryTimestamp(ctx context.Context, e *models.LogEntryAnon, ver
 	}
 	if e.Verification.SignedEntryTimestamp == nil {
 		return errors.New("signature missing")
+	}
+	if e.Body == nil {
+		return errors.New("entry body missing")
+	}
+	if e.IntegratedTime == nil {
+		return errors.New("integrated time missing")
+	}
+	if e.LogIndex == nil {
+		return errors.New("log index missing")
+	}
+	if e.LogID == nil {
+		return errors.New("log ID missing")
 	}
 
 	type bundle struct {
@@ -220,6 +261,12 @@ func VerifySignedEntryTimestamp(ctx context.Context, e *models.LogEntryAnon, ver
 // VerifyLogEntry performs verification of a LogEntry given a Rekor verifier.
 // Performs inclusion proof verification up to a verified root hash,
 // SignedEntryTimestamp verification, and checkpoint verification.
+// The entry is only considered verified if all checks succeed; any missing
+// or uninterpretable log metadata (inclusion proof, checkpoint, signed entry
+// timestamp, integrated time, log index, or log ID) results in an error, so
+// callers never observe a partially verified entry as valid. The integrated
+// time attested to by the signed entry timestamp is only meaningful once the
+// full receipt has verified.
 // nolint
 func VerifyLogEntry(ctx context.Context, e *models.LogEntryAnon, verifier signature.Verifier) error {
 	// Verify the inclusion proof using the body's leaf hash.
