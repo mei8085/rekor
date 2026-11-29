@@ -35,6 +35,11 @@ import (
 // swagger:model SearchIndex
 type SearchIndex struct {
 
+	// Opaque cursor from a previous response's `Next-Cursor` header. The cursor re-selects the next page of the frozen snapshot created by that request; `limit` may be changed between pages. The other query fields must match the request that created the cursor, and the cursor must have been issued by this server under its current log ranges. When `cursor` is set, `limit` must also be set.
+	//
+	// Pattern: ^[A-Za-z0-9_-]{16,1000}$
+	Cursor string `json:"cursor,omitempty"`
+
 	// email
 	// Format: email
 	Email strfmt.Email `json:"email,omitempty"`
@@ -42,6 +47,12 @@ type SearchIndex struct {
 	// hash
 	// Pattern: ^(sha512:)?[0-9a-fA-F]{128}$|^(sha256:)?[0-9a-fA-F]{64}$|^(sha1:)?[0-9a-fA-F]{40}$
 	Hash string `json:"hash,omitempty"`
+
+	// Maximum number of entry IDs to return in this page. Setting `limit` starts a resumable search snapshot when `cursor` is absent; if the query matches more than `limit` records, the response's `Next-Cursor` header selects the next page. Omitting both `limit` and `cursor` keeps the pre-existing behaviour of returning every matching ID at once.
+	//
+	// Maximum: 10000
+	// Minimum: 1
+	Limit int64 `json:"limit,omitempty"`
 
 	// operator
 	// Enum: ["and","or"]
@@ -60,11 +71,19 @@ type SearchIndex struct {
 func (m *SearchIndex) Validate(formats strfmt.Registry) error {
 	var res []error
 
+	if err := m.validateCursor(formats); err != nil {
+		res = append(res, err)
+	}
+
 	if err := m.validateEmail(formats); err != nil {
 		res = append(res, err)
 	}
 
 	if err := m.validateHash(formats); err != nil {
+		res = append(res, err)
+	}
+
+	if err := m.validateLimit(formats); err != nil {
 		res = append(res, err)
 	}
 
@@ -86,6 +105,18 @@ func (m *SearchIndex) Validate(formats strfmt.Registry) error {
 	return nil
 }
 
+func (m *SearchIndex) validateCursor(formats strfmt.Registry) error {
+	if typeutils.IsZero(m.Cursor) { // not required
+		return nil
+	}
+
+	if err := validate.Pattern("cursor", "body", m.Cursor, `^[A-Za-z0-9_-]{16,1000}$`); err != nil {
+		return err
+	}
+
+	return nil
+}
+
 func (m *SearchIndex) validateEmail(formats strfmt.Registry) error {
 	if typeutils.IsZero(m.Email) { // not required
 		return nil
@@ -104,6 +135,22 @@ func (m *SearchIndex) validateHash(formats strfmt.Registry) error {
 	}
 
 	if err := validate.Pattern("hash", "body", m.Hash, `^(sha512:)?[0-9a-fA-F]{128}$|^(sha256:)?[0-9a-fA-F]{64}$|^(sha1:)?[0-9a-fA-F]{40}$`); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (m *SearchIndex) validateLimit(formats strfmt.Registry) error {
+	if typeutils.IsZero(m.Limit) { // not required
+		return nil
+	}
+
+	if err := validate.MinimumInt("limit", "body", m.Limit, 1, false); err != nil {
+		return err
+	}
+
+	if err := validate.MaximumInt("limit", "body", m.Limit, 10000, false); err != nil {
 		return err
 	}
 

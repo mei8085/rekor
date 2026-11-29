@@ -75,6 +75,7 @@ const (
 	unsupportedPKIFormat           = "the PKI format requested is not supported by this server"
 	unexpectedInactiveShardError   = "unexpected error communicating with inactive shard"
 	maxSearchQueryLimit            = "more than max allowed %d entries in request"
+	cursorRequiresLimit            = "a cursor must be accompanied by a limit"
 )
 
 func errorMsg(message string, code int) *models.Error {

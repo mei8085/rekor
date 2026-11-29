@@ -68,8 +68,13 @@ func NewSearchIndexOK() *SearchIndexOK {
 
 // SearchIndexOK describes a response with status code 200, with default header values.
 //
-// Returns zero or more entry UUIDs from the transparency log based on search query
+// Returns zero or more entry IDs from the transparency log based on the search query. When the request asked for a bounded page (`limit`), `Next-Cursor` is set if more snapshot records remain and absent once the snapshot is exhausted.
 type SearchIndexOK struct {
+
+	// Opaque cursor selecting the next page of the same search snapshot. Echo it as the `cursor` field of an otherwise identical request. Only present for paginated searches with remaining records.
+	//
+	NextCursor string
+
 	Payload []string
 }
 
@@ -118,6 +123,13 @@ func (o *SearchIndexOK) GetPayload() []string {
 }
 
 func (o *SearchIndexOK) readResponse(response runtime.ClientResponse, consumer runtime.Consumer, formats strfmt.Registry) error {
+
+	// hydrates response header Next-Cursor
+	hdrNextCursor := response.GetHeader("Next-Cursor")
+
+	if hdrNextCursor != "" {
+		o.NextCursor = hdrNextCursor
+	}
 
 	// response payload
 	if err := consumer.Consume(response.Body(), &o.Payload); err != nil && !stderrors.Is(err, io.EOF) {

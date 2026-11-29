@@ -45,6 +45,8 @@ const (
 	operatorFlag       FlagType = "operator"
 	logIndexFlag       FlagType = "logIndex"
 	pkiFormatFlag      FlagType = "pkiFormat"
+	limitFlag          FlagType = "limit"
+	cursorFlag         FlagType = "cursor"
 	typeFlag           FlagType = "type"
 	fileFlag           FlagType = "file"
 	urlFlag            FlagType = "url"
@@ -178,6 +180,30 @@ func initializePFlagMap() {
 		uintFlag: func() pflag.Value {
 			// This validates the string is in base64 format
 			return valueFactory(uintFlag, validateUint, "")
+		},
+		limitFlag: func() pflag.Value {
+			// mirrors the openapi bounds on SearchIndex.limit
+			limitValidator := func(val string) error {
+				n, err := strconv.Atoi(val)
+				if err != nil {
+					return fmt.Errorf("limit must be an integer: %w", err)
+				}
+				if n < 1 || n > 10000 {
+					return errors.New("limit must be between 1 and 10000")
+				}
+				return nil
+			}
+			return valueFactory(limitFlag, limitValidator, "")
+		},
+		cursorFlag: func() pflag.Value {
+			// opaque to the CLI; the server rejects anything it did not issue
+			cursorValidator := func(val string) error {
+				if strings.TrimSpace(val) == "" {
+					return errors.New("cursor must not be empty")
+				}
+				return nil
+			}
+			return valueFactory(cursorFlag, cursorValidator, "")
 		},
 	}
 }

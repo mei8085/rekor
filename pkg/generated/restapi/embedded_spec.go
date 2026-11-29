@@ -50,7 +50,7 @@ func init() {
   "paths": {
     "/api/v1/index/retrieve": {
       "post": {
-        "description": "EXPERIMENTAL - this endpoint is offered as best effort only and may be changed or removed in future releases.\nThe results returned from this endpoint may be incomplete.\n",
+        "description": "EXPERIMENTAL - this endpoint is offered as best effort only and may be changed or removed in future releases.\nThe results returned from this endpoint may be incomplete: the endpoint reports what the search index currently contains, which is not a claim about what the transparency log contains.\nSetting ` + "`" + `limit` + "`" + ` (or passing back a ` + "`" + `cursor` + "`" + `) turns the search into a resumable snapshot. The first page freezes the set of entry IDs matching the query, and the returned ` + "`" + `Next-Cursor` + "`" + ` header selects the following records of that fixed set. Entries appended to the log (or otherwise added to the index) after the snapshot was created are not added to the snapshot, so a cursor always returns each matching record it covers exactly once. A cursor is bound to the query and to the log range it was created under; presenting it with a different query, after the log ranges have changed, or after the snapshot has expired is rejected with a 400 error.\n",
         "tags": [
           "index"
         ],
@@ -69,13 +69,19 @@ func init() {
         ],
         "responses": {
           "200": {
-            "description": "Returns zero or more entry UUIDs from the transparency log based on search query",
+            "description": "Returns zero or more entry IDs from the transparency log based on the search query. When the request asked for a bounded page (` + "`" + `limit` + "`" + `), ` + "`" + `Next-Cursor` + "`" + ` is set if more snapshot records remain and absent once the snapshot is exhausted.\n",
             "schema": {
               "type": "array",
               "items": {
                 "description": "Entry UUID in transparency log",
                 "type": "string",
                 "pattern": "^([0-9a-fA-F]{64}|[0-9a-fA-F]{80})$"
+              }
+            },
+            "headers": {
+              "Next-Cursor": {
+                "type": "string",
+                "description": "Opaque cursor selecting the next page of the same search snapshot. Echo it as the ` + "`" + `cursor` + "`" + ` field of an otherwise identical request. Only present for paginated searches with remaining records.\n"
               }
             }
           },
@@ -555,6 +561,11 @@ func init() {
     "SearchIndex": {
       "type": "object",
       "properties": {
+        "cursor": {
+          "description": "Opaque cursor from a previous response's ` + "`" + `Next-Cursor` + "`" + ` header. The cursor re-selects the next page of the frozen snapshot created by that request; ` + "`" + `limit` + "`" + ` may be changed between pages. The other query fields must match the request that created the cursor, and the cursor must have been issued by this server under its current log ranges. When ` + "`" + `cursor` + "`" + ` is set, ` + "`" + `limit` + "`" + ` must also be set.\n",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{16,1000}$"
+        },
         "email": {
           "type": "string",
           "format": "email"
@@ -562,6 +573,12 @@ func init() {
         "hash": {
           "type": "string",
           "pattern": "^(sha512:)?[0-9a-fA-F]{128}$|^(sha256:)?[0-9a-fA-F]{64}$|^(sha1:)?[0-9a-fA-F]{40}$"
+        },
+        "limit": {
+          "description": "Maximum number of entry IDs to return in this page. Setting ` + "`" + `limit` + "`" + ` starts a resumable search snapshot when ` + "`" + `cursor` + "`" + ` is absent; if the query matches more than ` + "`" + `limit` + "`" + ` records, the response's ` + "`" + `Next-Cursor` + "`" + ` header selects the next page. Omitting both ` + "`" + `limit` + "`" + ` and ` + "`" + `cursor` + "`" + ` keeps the pre-existing behaviour of returning every matching ID at once.\n",
+          "type": "integer",
+          "maximum": 10000,
+          "minimum": 1
         },
         "operator": {
           "type": "string",
@@ -973,7 +990,7 @@ func init() {
   "paths": {
     "/api/v1/index/retrieve": {
       "post": {
-        "description": "EXPERIMENTAL - this endpoint is offered as best effort only and may be changed or removed in future releases.\nThe results returned from this endpoint may be incomplete.\n",
+        "description": "EXPERIMENTAL - this endpoint is offered as best effort only and may be changed or removed in future releases.\nThe results returned from this endpoint may be incomplete: the endpoint reports what the search index currently contains, which is not a claim about what the transparency log contains.\nSetting ` + "`" + `limit` + "`" + ` (or passing back a ` + "`" + `cursor` + "`" + `) turns the search into a resumable snapshot. The first page freezes the set of entry IDs matching the query, and the returned ` + "`" + `Next-Cursor` + "`" + ` header selects the following records of that fixed set. Entries appended to the log (or otherwise added to the index) after the snapshot was created are not added to the snapshot, so a cursor always returns each matching record it covers exactly once. A cursor is bound to the query and to the log range it was created under; presenting it with a different query, after the log ranges have changed, or after the snapshot has expired is rejected with a 400 error.\n",
         "tags": [
           "index"
         ],
@@ -992,13 +1009,19 @@ func init() {
         ],
         "responses": {
           "200": {
-            "description": "Returns zero or more entry UUIDs from the transparency log based on search query",
+            "description": "Returns zero or more entry IDs from the transparency log based on the search query. When the request asked for a bounded page (` + "`" + `limit` + "`" + `), ` + "`" + `Next-Cursor` + "`" + ` is set if more snapshot records remain and absent once the snapshot is exhausted.\n",
             "schema": {
               "type": "array",
               "items": {
                 "description": "Entry UUID in transparency log",
                 "type": "string",
                 "pattern": "^([0-9a-fA-F]{64}|[0-9a-fA-F]{80})$"
+              }
+            },
+            "headers": {
+              "Next-Cursor": {
+                "type": "string",
+                "description": "Opaque cursor selecting the next page of the same search snapshot. Echo it as the ` + "`" + `cursor` + "`" + ` field of an otherwise identical request. Only present for paginated searches with remaining records.\n"
               }
             }
           },
@@ -2688,6 +2711,11 @@ func init() {
     "SearchIndex": {
       "type": "object",
       "properties": {
+        "cursor": {
+          "description": "Opaque cursor from a previous response's ` + "`" + `Next-Cursor` + "`" + ` header. The cursor re-selects the next page of the frozen snapshot created by that request; ` + "`" + `limit` + "`" + ` may be changed between pages. The other query fields must match the request that created the cursor, and the cursor must have been issued by this server under its current log ranges. When ` + "`" + `cursor` + "`" + ` is set, ` + "`" + `limit` + "`" + ` must also be set.\n",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{16,1000}$"
+        },
         "email": {
           "type": "string",
           "format": "email"
@@ -2695,6 +2723,12 @@ func init() {
         "hash": {
           "type": "string",
           "pattern": "^(sha512:)?[0-9a-fA-F]{128}$|^(sha256:)?[0-9a-fA-F]{64}$|^(sha1:)?[0-9a-fA-F]{40}$"
+        },
+        "limit": {
+          "description": "Maximum number of entry IDs to return in this page. Setting ` + "`" + `limit` + "`" + ` starts a resumable search snapshot when ` + "`" + `cursor` + "`" + ` is absent; if the query matches more than ` + "`" + `limit` + "`" + ` records, the response's ` + "`" + `Next-Cursor` + "`" + ` header selects the next page. Omitting both ` + "`" + `limit` + "`" + ` and ` + "`" + `cursor` + "`" + ` keeps the pre-existing behaviour of returning every matching ID at once.\n",
+          "type": "integer",
+          "maximum": 10000,
+          "minimum": 1
         },
         "operator": {
           "type": "string",

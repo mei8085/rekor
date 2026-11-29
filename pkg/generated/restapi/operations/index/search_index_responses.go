@@ -28,10 +28,14 @@ import (
 // SearchIndexOKCode is the HTTP code returned for type SearchIndexOK
 const SearchIndexOKCode int = 200
 
-// SearchIndexOK Returns zero or more entry UUIDs from the transparency log based on search query
+// SearchIndexOK Returns zero or more entry IDs from the transparency log based on the search query. When the request asked for a bounded page (`limit`), `Next-Cursor` is set if more snapshot records remain and absent once the snapshot is exhausted.
 //
 // swagger:response searchIndexOK
 type SearchIndexOK struct {
+
+	// Opaque cursor selecting the next page of the same search snapshot. Echo it as the `cursor` field of an otherwise identical request. Only present for paginated searches with remaining records.
+	//
+	NextCursor string `json:"Next-Cursor"`
 
 	// In: Body
 	Payload []string `json:"body,omitempty"`
@@ -41,6 +45,17 @@ type SearchIndexOK struct {
 func NewSearchIndexOK() *SearchIndexOK {
 
 	return &SearchIndexOK{}
+}
+
+// WithNextCursor adds the nextCursor to the search index o k response
+func (o *SearchIndexOK) WithNextCursor(nextCursor string) *SearchIndexOK {
+	o.NextCursor = nextCursor
+	return o
+}
+
+// SetNextCursor sets the nextCursor to the search index o k response
+func (o *SearchIndexOK) SetNextCursor(nextCursor string) {
+	o.NextCursor = nextCursor
 }
 
 // WithPayload adds the payload to the search index o k response
@@ -56,6 +71,13 @@ func (o *SearchIndexOK) SetPayload(payload []string) {
 
 // WriteResponse to the client
 func (o *SearchIndexOK) WriteResponse(rw http.ResponseWriter, producer runtime.Producer) {
+
+	// response header Next-Cursor
+
+	nextCursor := o.NextCursor
+	if nextCursor != "" {
+		rw.Header().Set("Next-Cursor", nextCursor)
+	}
 
 	rw.WriteHeader(200)
 	payload := o.Payload

@@ -83,7 +83,8 @@ type ClientService interface {
 // SearchIndex searches index by entry metadata.
 //
 // EXPERIMENTAL - this endpoint is offered as best effort only and may be changed or removed in future releases.
-// The results returned from this endpoint may be incomplete.
+// The results returned from this endpoint may be incomplete: the endpoint reports what the search index currently contains, which is not a claim about what the transparency log contains.
+// Setting `limit` (or passing back a `cursor`) turns the search into a resumable snapshot. The first page freezes the set of entry IDs matching the query, and the returned `Next-Cursor` header selects the following records of that fixed set. Entries appended to the log (or otherwise added to the index) after the snapshot was created are not added to the snapshot, so a cursor always returns each matching record it covers exactly once. A cursor is bound to the query and to the log range it was created under; presenting it with a different query, after the log ranges have changed, or after the snapshot has expired is rejected with a 400 error.
 // .
 //
 // This method does not support injected context.
@@ -104,7 +105,8 @@ func (a *Client) SearchIndex(params *SearchIndexParams, opts ...ClientOption) (*
 // SearchIndexContext searches index by entry metadata.
 //
 // EXPERIMENTAL - this endpoint is offered as best effort only and may be changed or removed in future releases.
-// The results returned from this endpoint may be incomplete.
+// The results returned from this endpoint may be incomplete: the endpoint reports what the search index currently contains, which is not a claim about what the transparency log contains.
+// Setting `limit` (or passing back a `cursor`) turns the search into a resumable snapshot. The first page freezes the set of entry IDs matching the query, and the returned `Next-Cursor` header selects the following records of that fixed set. Entries appended to the log (or otherwise added to the index) after the snapshot was created are not added to the snapshot, so a cursor always returns each matching record it covers exactly once. A cursor is bound to the query and to the log range it was created under; presenting it with a different query, after the log ranges have changed, or after the snapshot has expired is rejected with a 400 error.
 // .
 //
 // Do not use the deprecated [SearchIndexParams.Context] with this method: it would be ignored.

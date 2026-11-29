@@ -40,7 +40,8 @@ import (
 )
 
 type searchCmdOutput struct {
-	UUIDs []string
+	UUIDs      []string
+	NextCursor string `json:",omitempty"`
 }
 
 func (s *searchCmdOutput) String() string {
@@ -61,6 +62,10 @@ func addSearchPFlags(cmd *cobra.Command) error {
 	cmd.Flags().Var(NewFlagValue(subjectFlag, ""), "subject", "Subject Alternative Name (URI, DNS, or OtherName) stored on the entry — e.g. a GitHub OIDC SAN like https://github.com/owner/repo/.github/workflows/build.yml@refs/heads/main. Lookup is case-insensitive.")
 
 	cmd.Flags().Var(NewFlagValue(operatorFlag, ""), "operator", "operator to use for the search. supported values are 'and' and 'or'")
+
+	cmd.Flags().Var(NewFlagValue(limitFlag, ""), "limit", "maximum number of entry IDs to return; setting it starts a resumable search snapshot (1-10000)")
+
+	cmd.Flags().Var(NewFlagValue(cursorFlag, ""), "cursor", "opaque cursor from a previous --limit search to fetch the next page of that snapshot; requires --limit")
 	return nil
 }
 
@@ -203,6 +208,17 @@ var searchCmd = &cobra.Command{
 		if subjectStr != "" {
 			params.Query.Subject = subjectStr
 		}
+
+		cursor := viper.GetString("cursor")
+		limit := viper.GetInt("limit")
+		if cursor != "" && limit == 0 {
+			return nil, errors.New("--cursor requires --limit")
+		}
+		if limit != 0 {
+			params.Query.Limit = int64(limit)
+		}
+		params.Query.Cursor = cursor
+
 		resp, err := rekorClient.Index.SearchIndexContext(cmd.Context(), params)
 		if err != nil {
 			switch t := err.(type) {
@@ -224,8 +240,16 @@ var searchCmd = &cobra.Command{
 			fmt.Fprintln(os.Stderr, "Found matching entries (listed by UUID):")
 		}
 
+		// The next-page cursor describes the snapshot, not any record, so it goes to
+		// stderr and never mixes with the UUID list on stdout.
+		nextCursor := resp.NextCursor
+		if nextCursor != "" {
+			fmt.Fprintf(os.Stderr, "More results available; repeat the query with --limit and --cursor=%s to continue.\n", nextCursor)
+		}
+
 		return &searchCmdOutput{
-			UUIDs: resp.GetPayload(),
+			UUIDs:      resp.GetPayload(),
+			NextCursor: nextCursor,
 		}, nil
 	}),
 }

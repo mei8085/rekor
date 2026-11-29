@@ -61,6 +61,32 @@ the rekor server
 
 For examples of uploading signatures for all the supported types to rekor, see [the types documentation](types.md).
 
+#### Resumable index searches
+
+`POST /api/v1/index/retrieve` returns the entry IDs the search index currently
+matches. Setting `limit` turns a search into a resumable snapshot: the first
+page freezes the matching set, and the `Next-Cursor` response header selects the
+following records of that fixed set. Later pages never include entries that were
+appended to the log — or only reached the index — after the snapshot was created,
+so the union of all pages contains each matching record exactly once.
+
+Cursors are bound to the query that created them and to the configured log
+ranges. A cursor presented with a different query, after the shard set changes,
+after the snapshot expires (15 minutes), or without a `limit` is rejected with a
+400 response; persisting the cursor is not a substitute for re-running the query.
+Snapshots live in server memory, so they do not survive a restart.
+
+A snapshot — and an unpaginated search — only reports what the search index
+contains. The index is populated best-effort after an entry is accepted, so a
+snapshot is not a claim about the completeness of the transparency log.
+
+From the CLI, use `--limit` and pass the printed `--cursor` to fetch the next page:
+
+```shell
+rekor-cli search --email alice@example.com --limit 100
+rekor-cli search --email alice@example.com --limit 100 --cursor <cursor>
+```
+
 ### Verifying releases
 
 Starting with Rekor v1.6.0, release binaries and container images can be verified using either GitHub Artifact Attestations (`gh` CLI) or Sigstore's release artifact signing key (`artifact.pub` with `cosign`).

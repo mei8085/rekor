@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -38,91 +39,200 @@ import (
 )
 
 func SearchIndexHandler(params index.SearchIndexParams) middleware.Responder {
-	httpReqCtx := params.HTTPRequest.Context()
+	query := params.Query
 
-	queryOperator := params.Query.Operator
+	// A limit or cursor turns this into a resumable snapshot search; without them
+	// the endpoint keeps its original behaviour of returning every match at once.
+	paginated := query.Cursor != "" || query.Limit > 0
+	if query.Cursor != "" && query.Limit == 0 {
+		return handleRekorAPIError(params, http.StatusBadRequest,
+			errors.New("cursor requires limit"), cursorRequiresLimit)
+	}
+
+	// Resolve every query field once, so an unparsable public key is rejected with
+	// the same status it always was, and so the snapshot fingerprint is derived
+	// from exactly the values the lookup uses.
+	resolved, responder := resolveSearchQuery(params)
+	if responder != nil {
+		return responder
+	}
+	queryFingerprint, err := fingerprintQuery(resolved.fingerprint)
+	if err != nil {
+		return handleRekorAPIError(params, http.StatusInternalServerError, err, indexStorageUnexpectedResult)
+	}
+
+	rangeFingerprint := logRangeFingerprint(currentShardDescriptions())
+
+	// A continuation request selects records from the snapshot captured by the
+	// first page; it never re-queries the live index, so entries added later
+	// cannot join the result set.
+	if query.Cursor != "" {
+		snapshot, delivered, err := searchSnapshots.resolve(query.Cursor, queryFingerprint, rangeFingerprint)
+		if err != nil {
+			return handleRekorAPIError(params, http.StatusBadRequest, err, err.Error())
+		}
+		return respondWithSnapshotPage(params, snapshot, delivered)
+	}
+
+	matched, responder := searchIndexMatches(params.HTTPRequest.Context(), params, resolved)
+	if responder != nil {
+		return responder
+	}
+
+	if !paginated {
+		return index.NewSearchIndexOK().WithPayload(matched)
+	}
+
+	// An empty result needs no snapshot; returning it directly avoids retaining a
+	// store entry and matches the unpaginated empty response.
+	if len(matched) == 0 {
+		return index.NewSearchIndexOK().WithPayload([]string{})
+	}
+
+	snapshot, err := searchSnapshots.create(matched, queryFingerprint, rangeFingerprint)
+	if err != nil {
+		if errors.Is(err, ErrSearchSnapshotTooLarge) {
+			return handleRekorAPIError(params, http.StatusUnprocessableEntity, err, err.Error())
+		}
+		return handleRekorAPIError(params, http.StatusInternalServerError, err, indexStorageUnexpectedResult)
+	}
+	return respondWithSnapshotPage(params, snapshot, 0)
+}
+
+// respondWithSnapshotPage returns the next page of a snapshot, issuing a
+// Next-Cursor when more records remain. A snapshot that has vanished yields an
+// error rather than an empty page, so a caller cannot mistake an expired cursor
+// for the end of the results.
+func respondWithSnapshotPage(params index.SearchIndexParams, snapshot *searchSnapshot, offset int) middleware.Responder {
+	if snapshot == nil {
+		return handleRekorAPIError(params, http.StatusBadRequest, ErrCursorUnknown, ErrCursorUnknown.Error())
+	}
+	// The generated model already bounds limit to [1, 10000]; guard the zero case
+	// so a malformed request cannot produce an empty page for a non-empty snapshot.
+	limit := int(params.Query.Limit)
+	if limit <= 0 {
+		limit = 1
+	}
+	page, more := snapshot.page(offset, limit)
+	resp := index.NewSearchIndexOK().WithPayload(page)
+	if more {
+		cursor, err := cursorFor(snapshot, offset+len(page))
+		if err != nil {
+			return handleRekorAPIError(params, http.StatusInternalServerError, err, indexStorageUnexpectedResult)
+		}
+		resp.SetNextCursor(cursor)
+	}
+	return resp
+}
+
+// resolvedSearchQuery is a query with its lookup keys computed once. The handler
+// uses the same resolved keys both to fingerprint the snapshot and to look up
+// records, so the two can never disagree.
+type resolvedSearchQuery struct {
+	operator string
+	// lookupKey maps each query field that was provided to the index key it is
+	// looked up under.
+	hashKey, publicKeyKey, emailKey, subjectKey string
+	fingerprint                                 normalizedSearchQuery
+}
+
+// resolveSearchQuery canonicalizes a query's fields, returning the index keys to
+// look up and the normalized form used to fingerprint a snapshot. A non-nil
+// responder reports a bad request the same way the original handler did.
+func resolveSearchQuery(params index.SearchIndexParams) (resolvedSearchQuery, middleware.Responder) {
+	query := params.Query
+	resolved := resolvedSearchQuery{
+		operator: query.Operator,
+		fingerprint: normalizedSearchQuery{
+			Operator: query.Operator,
+			Email:    strings.ToLower(query.Email.String()),
+			Subject:  strings.ToLower(query.Subject),
+		},
+	}
 	// default to "or" if no operator is specified
-	if params.Query.Operator == "" {
-		queryOperator = "or"
+	if resolved.operator == "" {
+		resolved.operator = "or"
 	}
-	var result = NewCollection(queryOperator)
+	resolved.fingerprint.Operator = resolved.operator
 
-	var lookupKeys []string
-
-	if params.Query.Hash != "" {
+	if query.Hash != "" {
 		// This must be a valid hash
-		sha := strings.ToLower(util.PrefixSHA(params.Query.Hash))
-		if queryOperator == "or" {
-			lookupKeys = append(lookupKeys, sha)
-		} else {
-			resultUUIDs, err := indexStorageClient.LookupIndices(httpReqCtx, []string{sha})
-			if err != nil {
-				return handleRekorAPIError(params, http.StatusInternalServerError, fmt.Errorf("index storage error: %w", err), indexStorageUnexpectedResult)
-			}
-			result.Add(resultUUIDs)
-		}
+		resolved.hashKey = strings.ToLower(util.PrefixSHA(query.Hash))
+		resolved.fingerprint.Hash = resolved.hashKey
 	}
-	if params.Query.PublicKey != nil {
-		af, err := pki.NewArtifactFactory(pki.Format(conv.Value(params.Query.PublicKey.Format)))
+	if query.PublicKey != nil {
+		af, err := pki.NewArtifactFactory(pki.Format(conv.Value(query.PublicKey.Format)))
 		if err != nil {
-			return handleRekorAPIError(params, http.StatusBadRequest, err, unsupportedPKIFormat)
+			return resolved, handleRekorAPIError(params, http.StatusBadRequest, err, unsupportedPKIFormat)
 		}
-		keyReader := bytes.NewReader(params.Query.PublicKey.Content)
-
-		key, err := af.NewPublicKey(keyReader)
+		key, err := af.NewPublicKey(bytes.NewReader(query.PublicKey.Content))
 		if err != nil {
-			return handleRekorAPIError(params, http.StatusBadRequest, err, malformedPublicKey)
+			return resolved, handleRekorAPIError(params, http.StatusBadRequest, err, malformedPublicKey)
 		}
 		canonicalKey, err := key.CanonicalValue()
 		if err != nil {
-			return handleRekorAPIError(params, http.StatusInternalServerError, err, failedToGenerateCanonicalKey)
+			return resolved, handleRekorAPIError(params, http.StatusInternalServerError, err, failedToGenerateCanonicalKey)
 		}
-
 		keyHash := sha256.Sum256(canonicalKey)
-		keyHashStr := strings.ToLower(hex.EncodeToString(keyHash[:]))
-		if queryOperator == "or" {
-			lookupKeys = append(lookupKeys, keyHashStr)
-		} else {
-			resultUUIDs, err := indexStorageClient.LookupIndices(httpReqCtx, []string{keyHashStr})
-			if err != nil {
-				return handleRekorAPIError(params, http.StatusInternalServerError, fmt.Errorf("index storage error: %w", err), indexStorageUnexpectedResult)
-			}
-			result.Add(resultUUIDs)
-		}
+		resolved.publicKeyKey = strings.ToLower(hex.EncodeToString(keyHash[:]))
+		resolved.fingerprint.PublicKey = resolved.publicKeyKey
 	}
-	if params.Query.Email != "" {
-		emailStr := strings.ToLower(params.Query.Email.String())
-		if queryOperator == "or" {
-			lookupKeys = append(lookupKeys, emailStr)
-		} else {
-			resultUUIDs, err := indexStorageClient.LookupIndices(httpReqCtx, []string{emailStr})
-			if err != nil {
-				return handleRekorAPIError(params, http.StatusInternalServerError, fmt.Errorf("index storage error: %w", err), indexStorageUnexpectedResult)
-			}
-			result.Add(resultUUIDs)
-		}
+	if query.Email != "" {
+		resolved.emailKey = strings.ToLower(query.Email.String())
 	}
-	if params.Query.Subject != "" {
-		subjectStr := strings.ToLower(params.Query.Subject)
-		if queryOperator == "or" {
-			lookupKeys = append(lookupKeys, subjectStr)
-		} else {
-			resultUUIDs, err := indexStorageClient.LookupIndices(httpReqCtx, []string{subjectStr})
-			if err != nil {
-				return handleRekorAPIError(params, http.StatusInternalServerError, fmt.Errorf("index storage error: %w", err), indexStorageUnexpectedResult)
-			}
-			result.Add(resultUUIDs)
+	if query.Subject != "" {
+		resolved.subjectKey = strings.ToLower(query.Subject)
+	}
+	return resolved, nil
+}
+
+// currentShardDescriptions renders the configured log ranges for fingerprinting.
+// Cursors are bound to this value, so a shard change invalidates them.
+func currentShardDescriptions() []string {
+	if api == nil || api.logRanges == nil {
+		return nil
+	}
+	descriptions := make([]string, 0, len(api.logRanges.GetInactive())+1)
+	for _, r := range api.logRanges.GetInactive() {
+		descriptions = append(descriptions, fmt.Sprintf("%d/%d", r.TreeID, r.TreeLength))
+	}
+	active := api.logRanges.GetActive()
+	descriptions = append(descriptions, fmt.Sprintf("%d/active", active.TreeID))
+	return descriptions
+}
+
+// searchIndexMatches runs the query against index storage, returning the set of
+// matching entry IDs. A non-nil responder reports an error to the caller.
+func searchIndexMatches(httpReqCtx context.Context, params index.SearchIndexParams, resolved resolvedSearchQuery) ([]string, middleware.Responder) {
+	var result = NewCollection(resolved.operator)
+
+	// "or" unions every provided key in one batched lookup; "and" looks each key up
+	// separately so the Collection can intersect the per-key subsets.
+	var lookupKeys []string
+	keys := []string{resolved.hashKey, resolved.publicKeyKey, resolved.emailKey, resolved.subjectKey}
+	for _, key := range keys {
+		if key == "" {
+			continue
 		}
+		if resolved.operator == "or" {
+			lookupKeys = append(lookupKeys, key)
+			continue
+		}
+		resultUUIDs, err := indexStorageClient.LookupIndices(httpReqCtx, []string{key})
+		if err != nil {
+			return nil, handleRekorAPIError(params, http.StatusInternalServerError, fmt.Errorf("index storage error: %w", err), indexStorageUnexpectedResult)
+		}
+		result.Add(resultUUIDs)
 	}
 	if len(lookupKeys) > 0 {
 		resultUUIDs, err := indexStorageClient.LookupIndices(httpReqCtx, lookupKeys)
 		if err != nil {
-			return handleRekorAPIError(params, http.StatusInternalServerError, fmt.Errorf("index storage error: %w", err), indexStorageUnexpectedResult)
+			return nil, handleRekorAPIError(params, http.StatusInternalServerError, fmt.Errorf("index storage error: %w", err), indexStorageUnexpectedResult)
 		}
 		result.Add(resultUUIDs)
 	}
 
-	return index.NewSearchIndexOK().WithPayload(result.Values())
+	return result.Values(), nil
 }
 
 func SearchIndexNotImplementedHandler(_ index.SearchIndexParams) middleware.Responder {

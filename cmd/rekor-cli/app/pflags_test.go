@@ -810,6 +810,30 @@ func TestSubjectFlagValidation(t *testing.T) {
 	}
 }
 
+func TestLimitAndCursorFlagValidation(t *testing.T) {
+	tests := []struct {
+		caseDesc    string
+		flag        FlagType
+		value       string
+		expectError bool
+	}{
+		{caseDesc: "limit min", flag: limitFlag, value: "1", expectError: false},
+		{caseDesc: "limit max", flag: limitFlag, value: "10000", expectError: false},
+		{caseDesc: "limit zero", flag: limitFlag, value: "0", expectError: true},
+		{caseDesc: "limit over max", flag: limitFlag, value: "10001", expectError: true},
+		{caseDesc: "limit not a number", flag: limitFlag, value: "ten", expectError: true},
+		{caseDesc: "cursor non-empty", flag: cursorFlag, value: "v1.AAAAAAAAAAAAAAAAAAAAAA", expectError: false},
+		{caseDesc: "cursor empty", flag: cursorFlag, value: "", expectError: true},
+	}
+	for _, tc := range tests {
+		initializePFlagMap()
+		v := NewFlagValue(tc.flag, "")
+		if err := v.Set(tc.value); (err != nil) != tc.expectError {
+			t.Errorf("%s: unexpected validation result: %v", tc.caseDesc, err)
+		}
+	}
+}
+
 func TestParseTypeFlag(t *testing.T) {
 	type test struct {
 		caseDesc      string
