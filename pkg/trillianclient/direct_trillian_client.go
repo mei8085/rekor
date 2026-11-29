@@ -227,28 +227,51 @@ func (t *directTrillianClient) GetLeafAndProofByIndex(ctx context.Context, index
 			LeafIndex: index,
 			TreeSize:  int64(root.TreeSize), //nolint:gosec
 		})
-
-	if resp != nil && resp.Proof != nil {
-		if err := proof.VerifyInclusion(rfc6962.DefaultHasher, uint64(index), root.TreeSize, resp.GetLeaf().MerkleLeafHash, resp.Proof.Hashes, root.RootHash); err != nil { //nolint:gosec
-			return &internalclient.Response{
-				Status: status.Code(err),
-				Err:    err,
-			}
-		}
+	if err != nil {
 		return &internalclient.Response{
 			Status: status.Code(err),
 			Err:    err,
-			GetLeafAndProofResult: &trillian.GetEntryAndProofResponse{
-				Proof:         resp.Proof,
-				Leaf:          resp.Leaf,
-				SignedLogRoot: slr,
-			},
 		}
 	}
 
+	// Only return a result once the proof has been checked against the root and
+	// the leaf it came with; a response that fails verification (or lacks the
+	// pieces needed to verify it) must be reported as an error, never surfaced
+	// as if it were a valid leaf.
+	if resp == nil || resp.Proof == nil || resp.Leaf == nil {
+		err := fmt.Errorf("no entry and proof returned for index %d", index)
+		return &internalclient.Response{
+			Status: codes.Internal,
+			Err:    err,
+		}
+	}
+	if resp.Leaf.LeafIndex != index {
+		err := fmt.Errorf("requested index %d but got leaf at index %d", index, resp.Leaf.LeafIndex)
+		return &internalclient.Response{
+			Status: codes.Internal,
+			Err:    err,
+		}
+	}
+	if !bytes.Equal(rfc6962.DefaultHasher.HashLeaf(resp.Leaf.LeafValue), resp.Leaf.MerkleLeafHash) {
+		err := fmt.Errorf("leaf value at index %d does not match its Merkle leaf hash", index)
+		return &internalclient.Response{
+			Status: codes.Internal,
+			Err:    err,
+		}
+	}
+	if err := proof.VerifyInclusion(rfc6962.DefaultHasher, uint64(index), root.TreeSize, resp.Leaf.MerkleLeafHash, resp.Proof.Hashes, root.RootHash); err != nil { //nolint:gosec
+		return &internalclient.Response{
+			Status: status.Code(err),
+			Err:    err,
+		}
+	}
 	return &internalclient.Response{
-		Status: status.Code(err),
-		Err:    err,
+		Status: codes.OK,
+		GetLeafAndProofResult: &trillian.GetEntryAndProofResponse{
+			Proof:         resp.Proof,
+			Leaf:          resp.Leaf,
+			SignedLogRoot: slr,
+		},
 	}
 }
 

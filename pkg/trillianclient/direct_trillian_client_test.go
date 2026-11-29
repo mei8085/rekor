@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/transparency-dev/merkle/rfc6962"
+	testonlymerkle "github.com/transparency-dev/merkle/testonly"
 	spb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -356,4 +357,130 @@ func TestDirectClient_AddLeaf_ContextCanceled(t *testing.T) {
 	require.Error(t, resp.Err)
 	require.Equal(t, codes.Canceled, resp.Status)
 	require.NotNil(t, resp.GetAddResult)
+}
+
+// TestDirectClient_GetLeafAndProofByIndex_RejectsMismatch covers the
+// requirement that neither a malformed nor a mismatched index response is ever
+// returned as a valid leaf/proof result.
+func TestDirectClient_GetLeafAndProofByIndex_RejectsMismatch(t *testing.T) {
+	hasher := rfc6962.DefaultHasher
+	values := [][]byte{[]byte("leaf-0"), []byte("leaf-1"), []byte("leaf-2")}
+	tree := merkleTree(values...)
+	proof, err := tree.InclusionProof(1, tree.Size())
+	require.NoError(t, err)
+	slr := mkSLR(t, tree.Size(), tree.Hash())
+	const index = 1
+
+	tests := []struct {
+		name string
+		resp *trillian.GetEntryAndProofResponse
+		err  error
+	}{
+		{
+			name: "nil response",
+			resp: nil,
+		},
+		{
+			name: "missing proof",
+			resp: &trillian.GetEntryAndProofResponse{
+				Leaf: &trillian.LogLeaf{LeafValue: values[index], LeafIndex: index, MerkleLeafHash: hasher.HashLeaf(values[index])},
+			},
+		},
+		{
+			name: "missing leaf",
+			resp: &trillian.GetEntryAndProofResponse{
+				Proof: &trillian.Proof{LeafIndex: index, Hashes: proof},
+			},
+		},
+		{
+			name: "leaf index is not the requested index",
+			resp: &trillian.GetEntryAndProofResponse{
+				Leaf:  &trillian.LogLeaf{LeafValue: values[0], LeafIndex: 0, MerkleLeafHash: hasher.HashLeaf(values[0])},
+				Proof: &trillian.Proof{LeafIndex: index, Hashes: proof},
+			},
+		},
+		{
+			name: "leaf value does not match its Merkle leaf hash",
+			resp: &trillian.GetEntryAndProofResponse{
+				Leaf:  &trillian.LogLeaf{LeafValue: []byte("tampered"), LeafIndex: index, MerkleLeafHash: hasher.HashLeaf(values[index])},
+				Proof: &trillian.Proof{LeafIndex: index, Hashes: proof},
+			},
+		},
+		{
+			name: "proof does not verify",
+			resp: &trillian.GetEntryAndProofResponse{
+				Leaf:  &trillian.LogLeaf{LeafValue: values[index], LeafIndex: index, MerkleLeafHash: hasher.HashLeaf(values[index])},
+				Proof: &trillian.Proof{LeafIndex: index, Hashes: [][]byte{make([]byte, 32)}},
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mockCtl := gomock.NewController(t)
+			defer mockCtl.Finish()
+
+			s, closeFn, err := testonly.NewMockServer(mockCtl)
+			require.NoError(t, err)
+			defer closeFn()
+
+			s.Log.EXPECT().GetLatestSignedLogRoot(gomock.Any(), gomock.Any()).Return(
+				&trillian.GetLatestSignedLogRootResponse{SignedLogRoot: slr}, nil,
+			).Times(1)
+			s.Log.EXPECT().GetEntryAndProof(gomock.Any(), gomock.Any()).Return(test.resp, test.err).Times(1)
+
+			conn := dialMock(t, s.Addr)
+			tc := newDirectTrillianClient(trillian.NewTrillianLogClient(conn), 42)
+
+			resp := tc.GetLeafAndProofByIndex(context.Background(), index)
+			require.Error(t, resp.Err)
+			require.NotEqual(t, codes.OK, resp.Status)
+			require.Nil(t, resp.GetLeafAndProofResult, "a rejected response must not carry a result")
+		})
+	}
+}
+
+// TestDirectClient_GetLeafAndProofByIndex_AcceptsValid proves the happy path
+// still returns the leaf and proof once everything verifies.
+func TestDirectClient_GetLeafAndProofByIndex_AcceptsValid(t *testing.T) {
+	hasher := rfc6962.DefaultHasher
+	values := [][]byte{[]byte("leaf-0"), []byte("leaf-1"), []byte("leaf-2")}
+	tree := merkleTree(values...)
+	proof, err := tree.InclusionProof(1, tree.Size())
+	require.NoError(t, err)
+	slr := mkSLR(t, tree.Size(), tree.Hash())
+	const index = 1
+
+	mockCtl := gomock.NewController(t)
+	defer mockCtl.Finish()
+
+	s, closeFn, err := testonly.NewMockServer(mockCtl)
+	require.NoError(t, err)
+	defer closeFn()
+
+	s.Log.EXPECT().GetLatestSignedLogRoot(gomock.Any(), gomock.Any()).Return(
+		&trillian.GetLatestSignedLogRootResponse{SignedLogRoot: slr}, nil,
+	).Times(1)
+	s.Log.EXPECT().GetEntryAndProof(gomock.Any(), gomock.Any()).Return(
+		&trillian.GetEntryAndProofResponse{
+			Leaf:  &trillian.LogLeaf{LeafValue: values[index], LeafIndex: index, MerkleLeafHash: hasher.HashLeaf(values[index])},
+			Proof: &trillian.Proof{LeafIndex: index, Hashes: proof},
+		}, nil,
+	).Times(1)
+
+	conn := dialMock(t, s.Addr)
+	tc := newDirectTrillianClient(trillian.NewTrillianLogClient(conn), 42)
+
+	resp := tc.GetLeafAndProofByIndex(context.Background(), index)
+	require.NoError(t, resp.Err)
+	require.Equal(t, codes.OK, resp.Status)
+	require.NotNil(t, resp.GetLeafAndProofResult)
+	require.EqualValues(t, index, resp.GetLeafAndProofResult.Leaf.LeafIndex)
+}
+
+// merkleTree builds a testonly Merkle tree over the given leaf values.
+func merkleTree(values ...[]byte) *testonlymerkle.Tree {
+	tree := testonlymerkle.New(rfc6962.DefaultHasher)
+	tree.AppendData(values...)
+	return tree
 }

@@ -57,6 +57,7 @@ import (
 	"github.com/sigstore/rekor/pkg/util"
 	"github.com/sigstore/sigstore/pkg/signature"
 	"github.com/sigstore/sigstore/pkg/signature/options"
+	merkleproof "github.com/transparency-dev/merkle/proof"
 )
 
 const (
@@ -79,14 +80,105 @@ func signEntry(ctx context.Context, signer signature.Signer, entry models.LogEnt
 	return signature, nil
 }
 
+// ErrEntryMismatch indicates that the transparency log returned content which
+// is not the entry the caller asked for, or whose pieces are not internally
+// consistent. Such a response must never be treated as a valid entry (or as
+// "not found"): it is a backend integrity failure and is surfaced as an error.
+var ErrEntryMismatch = errors.New("log entry does not match request")
+
+// verifyLeafAndProof binds a leaf, its inclusion proof and the signed log root
+// together before any of them is served to a caller:
+//   - the proof must be for the leaf's own index,
+//   - the leaf value must hash to the Merkle leaf hash that identifies it,
+//   - the proof must verify against the root hash.
+//
+// This re-checks, at the API boundary, invariants that individual callers
+// might otherwise assume rather than verify.
+func verifyLeafAndProof(leaf *trillian.LogLeaf, proof *trillian.Proof, root *ttypes.LogRootV1) error {
+	if leaf == nil {
+		return fmt.Errorf("%w: no leaf returned", ErrEntryMismatch)
+	}
+	if proof == nil {
+		return fmt.Errorf("%w: no inclusion proof returned", ErrEntryMismatch)
+	}
+	if root == nil {
+		return fmt.Errorf("%w: no log root returned", ErrEntryMismatch)
+	}
+	if leaf.LeafIndex < 0 {
+		return fmt.Errorf("%w: leaf has negative index %d", ErrEntryMismatch, leaf.LeafIndex)
+	}
+	if leaf.LeafIndex != proof.LeafIndex {
+		return fmt.Errorf("%w: proof is for leaf index %d but leaf is at index %d", ErrEntryMismatch, proof.LeafIndex, leaf.LeafIndex)
+	}
+	if len(leaf.MerkleLeafHash) == 0 {
+		return fmt.Errorf("%w: leaf is missing its Merkle leaf hash", ErrEntryMismatch)
+	}
+	hasher := rfc6962.DefaultHasher
+	if !bytes.Equal(hasher.HashLeaf(leaf.LeafValue), leaf.MerkleLeafHash) {
+		return fmt.Errorf("%w: leaf value does not hash to its Merkle leaf hash", ErrEntryMismatch)
+	}
+	if err := merkleproof.VerifyInclusion(hasher, uint64(leaf.LeafIndex), root.TreeSize, leaf.MerkleLeafHash, proof.Hashes, root.RootHash); err != nil { //nolint:gosec
+		return fmt.Errorf("%w: inclusion proof does not verify against log root: %v", ErrEntryMismatch, err)
+	}
+	return nil
+}
+
+// verifyEntryIDMatchesRequest confirms that the single entry produced for a
+// lookup is keyed by the EntryID of the requested shard and Merkle leaf hash.
+// The expected EntryID is rebuilt from decoded hash bytes so that the
+// comparison is independent of the caller's hex casing.
+func verifyEntryIDMatchesRequest(logEntry models.LogEntry, tid int64, requestedHash []byte) error {
+	expected, err := sharding.CreateEntryIDFromParts(fmt.Sprintf("%x", tid), hex.EncodeToString(requestedHash))
+	if err != nil {
+		return fmt.Errorf("%w: building expected entry ID: %v", ErrEntryMismatch, err)
+	}
+	expectedID := expected.ReturnEntryIDString()
+	if len(logEntry) != 1 {
+		return fmt.Errorf("%w: expected exactly one entry, got %d", ErrEntryMismatch, len(logEntry))
+	}
+	for id := range logEntry {
+		if id != expectedID {
+			return fmt.Errorf("%w: requested %s, got %s", ErrEntryMismatch, expectedID, id)
+		}
+	}
+	return nil
+}
+
+// verifyEntryBelongsToTree confirms that the single entry produced for a
+// lookup is keyed by an EntryID belonging to the shard it was read from.
+func verifyEntryBelongsToTree(logEntry models.LogEntry, tid int64) error {
+	if len(logEntry) != 1 {
+		return fmt.Errorf("%w: expected exactly one entry, got %d", ErrEntryMismatch, len(logEntry))
+	}
+	for id := range logEntry {
+		entryTID, err := sharding.TreeID(id)
+		if err != nil {
+			return fmt.Errorf("%w: parsing returned entry ID %s: %v", ErrEntryMismatch, id, err)
+		}
+		if entryTID != tid {
+			return fmt.Errorf("%w: entry belongs to tree %d, expected %d", ErrEntryMismatch, entryTID, tid)
+		}
+	}
+	return nil
+}
+
 // logEntryFromLeaf creates a signed LogEntry struct from trillian structs
 func logEntryFromLeaf(ctx context.Context, leaf *trillian.LogLeaf, signedLogRoot *trillian.SignedLogRoot,
 	proof *trillian.Proof, tid int64, ranges *sharding.LogRanges, cachedCheckpoints map[int64]string,
 	checkpointHostname string) (models.LogEntry, error) {
 
+	if signedLogRoot == nil {
+		return nil, fmt.Errorf("%w: no signed log root returned", ErrEntryMismatch)
+	}
 	log.ContextLogger(ctx).Debugf("log entry from leaf %d", leaf.GetLeafIndex())
 	root := &ttypes.LogRootV1{}
 	if err := root.UnmarshalBinary(signedLogRoot.LogRoot); err != nil {
+		return nil, fmt.Errorf("unmarshalling log root: %w", err)
+	}
+	// Refuse to build an entry unless the leaf, proof and root agree with each
+	// other; otherwise a mismatched or tampered response would be handed to the
+	// caller as if it were trustworthy.
+	if err := verifyLeafAndProof(leaf, proof, root); err != nil {
 		return nil, err
 	}
 	hashes := []string{}
@@ -660,13 +752,22 @@ func SearchLogQueryHandler(params entries.SearchLogQueryParams) middleware.Respo
 			searchByHashResults[i] = results
 		}
 
-		for _, hashMap := range searchByHashResults {
+		for i, hashMap := range searchByHashResults {
+			requestedHash := searchHashes[i]
 			for shard, leafResp := range hashMap {
 				if leafResp == nil {
 					continue
 				}
+				// The response must be the leaf whose hash was searched for; a
+				// different leaf would not answer the caller's query.
+				if leafResp.Leaf == nil || !bytes.Equal(leafResp.Leaf.MerkleLeafHash, requestedHash) {
+					return handleRekorAPIError(params, http.StatusInternalServerError, fmt.Errorf("%w: returned leaf does not match requested hash %s", ErrEntryMismatch, hex.EncodeToString(requestedHash)), trillianUnexpectedResult)
+				}
 				logEntry, err := logEntryFromLeaf(httpReqCtx, leafResp.Leaf, leafResp.SignedLogRoot, leafResp.Proof, shard, api.logRanges, api.cachedCheckpoints, api.checkpointHostname)
 				if err != nil {
+					return handleRekorAPIError(params, http.StatusInternalServerError, err, trillianUnexpectedResult)
+				}
+				if err := verifyEntryIDMatchesRequest(logEntry, shard, requestedHash); err != nil {
 					return handleRekorAPIError(params, http.StatusInternalServerError, err, trillianUnexpectedResult)
 				}
 				resultPayload = append(resultPayload, logEntry)
@@ -708,12 +809,27 @@ func retrieveLogEntryByIndex(ctx context.Context, logIndex int) (models.LogEntry
 	}
 
 	result := resp.GetLeafAndProofResult
+	if result == nil {
+		return models.LogEntry{}, ErrNotFound
+	}
 	leaf := result.Leaf
 	if leaf == nil {
 		return models.LogEntry{}, ErrNotFound
 	}
+	// The requested virtual index was resolved to this shard-local index; a leaf
+	// returned for any other position is not the entry that was asked for.
+	if leaf.LeafIndex != resolvedIndex {
+		return models.LogEntry{}, fmt.Errorf("%w: requested index %d resolved to %d, got leaf at index %d", ErrEntryMismatch, logIndex, resolvedIndex, leaf.LeafIndex)
+	}
 
-	return logEntryFromLeaf(ctx, leaf, result.SignedLogRoot, result.Proof, tid, api.logRanges, api.cachedCheckpoints, api.checkpointHostname)
+	logEntry, err := logEntryFromLeaf(ctx, leaf, result.SignedLogRoot, result.Proof, tid, api.logRanges, api.cachedCheckpoints, api.checkpointHostname)
+	if err != nil {
+		return models.LogEntry{}, err
+	}
+	if err := verifyEntryBelongsToTree(logEntry, tid); err != nil {
+		return models.LogEntry{}, err
+	}
+	return logEntry, nil
 }
 
 // Retrieve a Log Entry
@@ -778,18 +894,32 @@ func retrieveUUIDFromTree(ctx context.Context, uuid string, tid int64) (models.L
 	switch resp.Status {
 	case codes.OK:
 		result := resp.GetLeafAndProofResult
+		if result == nil {
+			return models.LogEntry{}, ErrNotFound
+		}
 		if resp.Err != nil {
-			// this shouldn't be possible since GetLeafAndProofByHash verifies the inclusion proof using a computed leaf hash
-			// so this is just a defensive check
-			if result.Leaf == nil {
-				return models.LogEntry{}, ErrNotFound
-			}
-			return models.LogEntry{}, resp.Err
+			// GetLeafAndProofByHash verifies the inclusion proof against a
+			// computed leaf hash; a non-nil Err means that verification failed.
+			// Never fall through to serving the leaf in that case.
+			return models.LogEntry{}, fmt.Errorf("%w: %v", ErrEntryMismatch, resp.Err)
+		}
+		if result.Leaf == nil {
+			return models.LogEntry{}, ErrNotFound
+		}
+		// The proof lookup was keyed by the requested Merkle leaf hash; make
+		// sure the leaf that came back is the one the caller asked for before
+		// turning it into a response.
+		if !bytes.Equal(result.Leaf.MerkleLeafHash, hashValue) {
+			return models.LogEntry{}, fmt.Errorf("%w: returned leaf hash %s does not match requested UUID %s", ErrEntryMismatch, hex.EncodeToString(result.Leaf.MerkleLeafHash), uuid)
 		}
 
 		logEntry, err := logEntryFromLeaf(ctx, result.Leaf, result.SignedLogRoot, result.Proof, tid, api.logRanges, api.cachedCheckpoints, api.checkpointHostname)
 		if err != nil {
 			return models.LogEntry{}, fmt.Errorf("could not create log entry from leaf: %w", err)
+		}
+		// The response must be keyed by the requested tree ID and UUID.
+		if err := verifyEntryIDMatchesRequest(logEntry, tid, hashValue); err != nil {
+			return models.LogEntry{}, err
 		}
 		return logEntry, nil
 
